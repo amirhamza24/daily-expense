@@ -2,6 +2,7 @@
 
 import React, { Fragment, useState, useEffect, useTransition } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
+import Link from "next/link";
 import {
   Search,
   SearchX,
@@ -16,6 +17,10 @@ import {
   Plus,
   Receipt,
   LayoutGrid,
+  ArrowUpRight,
+  ArrowDownLeft,
+  HandCoins,
+  Banknote,
 } from "lucide-react";
 import { Select, type SelectOption } from "./Select";
 import ExpenseModal from "./ExpenseModal";
@@ -41,8 +46,26 @@ export interface ExpenseItem {
   splits: ExpenseSplitView[];
 }
 
+export type MoneyKind = "lent" | "borrowed" | "repaid" | "paidback";
+
+/** One list row: an expense/income, or a lend & borrow record or payment. */
+export type ExpenseRow =
+  | (ExpenseItem & { kind: "expense"; balanceAfter: number })
+  | {
+      kind: MoneyKind;
+      id: string;
+      title: string;
+      amount: number;
+      note: string | null;
+      expenseDate: Date;
+      person: string;
+      balanceAfter: number;
+    };
+
 interface ExpensesClientProps {
-  expenses: ExpenseItem[];
+  rows: ExpenseRow[];
+  /** Account holder name, used in the export file name. */
+  userName?: string;
   allExpensesForCSV: Array<{
     title: string;
     amount: number;
@@ -72,12 +95,46 @@ const CATEGORIES = [
   "Income",
 ];
 
-const categoryOptions = (m: Messages): SelectOption[] =>
-  CATEGORIES.map((cat) =>
+const moneyMeta: Record<MoneyKind, { icon: React.ComponentType<{ className?: string }>; tint: string }> = {
+  lent: { icon: ArrowUpRight, tint: "bg-success-soft text-success" },
+  borrowed: { icon: ArrowDownLeft, tint: "bg-warning-soft text-warning" },
+  repaid: { icon: HandCoins, tint: "bg-success-soft text-success" },
+  paidback: { icon: Banknote, tint: "bg-warning-soft text-warning" },
+};
+
+/** Money coming into the wallet. */
+const isInflow = (r: ExpenseRow) =>
+  r.kind === "expense" ? r.category === "Income" : r.kind === "borrowed" || r.kind === "repaid";
+
+const categoryOptions = (m: Messages): SelectOption[] => [
+  ...CATEGORIES.map((cat) =>
     cat === "All"
       ? { value: cat, label: m.expenses.allCategories, icon: LayoutGrid, iconClassName: "bg-subtle text-muted" }
       : { value: cat, label: categoryLabel(m, cat), icon: getCategoryIcon(cat), iconClassName: getCategoryGlow(cat) },
+  ),
+  { value: "LendBorrow", label: m.history.tabs.LendBorrow, icon: HandCoins, iconClassName: moneyMeta.lent.tint },
+];
+
+/** "Jane Doe" -> "Jane_Doe_"; keeps letters/digits in any script, drops characters unsafe in file names. */
+function fileNamePrefix(name?: string) {
+  const safe = (name ?? "")
+    .trim()
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, "_")
+    .replace(/^_+|_+$/g, "");
+  return safe ? `${safe}_` : "";
+}
+
+/** "Balance after" cell, shared by both row kinds. */
+function BalanceCell({ value, money }: { value: number; money: (v: number) => string }) {
+  return (
+    <td className="text-right whitespace-nowrap">
+      <span className={`tabular ${value < 0 ? "text-danger" : "text-muted"}`}>
+        {value < 0 && "−"}
+        {money(value)}
+      </span>
+    </td>
   );
+}
 
 const DATE_VALUES = ["all", "today", "yesterday", "week", "month", "custom"] as const;
 const dateOptions = (m: Messages): SelectOption[] =>
@@ -89,8 +146,9 @@ const sortOptions = (m: Messages): SelectOption[] => [
 ];
 
 export default function ExpensesClient({
-  expenses,
+  rows,
   allExpensesForCSV,
+  userName,
   pagination,
 }: ExpensesClientProps) {
   const router = useRouter();
@@ -224,7 +282,7 @@ export default function ExpensesClient({
       link.setAttribute("href", url);
       link.setAttribute(
         "download",
-        `Expensify_Report_${new Date().toISOString().slice(0, 10)}.csv`,
+        `${fileNamePrefix(userName)}Expensify_Report_${new Date().toISOString().slice(0, 10)}.csv`,
       );
       document.body.appendChild(link);
       link.click();
@@ -362,6 +420,7 @@ export default function ExpensesClient({
                       placeholderText={m.expenses.startDate}
                       {...datePickerI18n}
                       fixedHeight
+                      portalId="root-portal"
                       className="input pl-9 cursor-pointer"
                       wrapperClassName="w-full"
                     />
@@ -380,6 +439,7 @@ export default function ExpensesClient({
                       placeholderText={m.expenses.endDate}
                       {...datePickerI18n}
                       fixedHeight
+                      portalId="root-portal"
                       className="input pl-9 cursor-pointer"
                       wrapperClassName="w-full"
                     />
@@ -410,7 +470,7 @@ export default function ExpensesClient({
         </form>
 
         {/* Table */}
-        {expenses.length === 0 ? (
+        {rows.length === 0 ? (
           <div className="flex flex-col items-center justify-center text-center px-6 py-16">
             <div className="h-10 w-10 rounded-full bg-subtle flex items-center justify-center mb-3">
               <SearchX className="h-5 w-5 text-faint" />
@@ -431,13 +491,74 @@ export default function ExpensesClient({
                   <th className="hidden md:table-cell">{m.expenses.colCategory}</th>
                   <th className="hidden sm:table-cell">{m.expenses.colDate}</th>
                   <th className="text-right!">{m.expenses.colAmount}</th>
+                  <th className="text-right! whitespace-nowrap">{m.expenses.colBalance}</th>
                   <th className="w-px">
                     <span className="sr-only">{m.expenses.colActions}</span>
                   </th>
                 </tr>
               </thead>
               <tbody className="stagger-rows" key={searchParams.toString()}>
-                {expenses.map((exp) => {
+                {rows.map((row) => {
+                  if (row.kind !== "expense") {
+                    const meta = moneyMeta[row.kind];
+                    const MoneyIcon = meta.icon;
+                    const inflow = isInflow(row);
+                    const href = `/lend-borrow?person=${encodeURIComponent(row.person)}`;
+                    const openLabel = m.history.openInLendBorrow(row.person);
+                    return (
+                      <tr key={row.id}>
+                        <td>
+                          <div className="flex items-center gap-3 min-w-0">
+                            <span
+                              className={`h-8 w-8 shrink-0 rounded-lg flex items-center justify-center ${meta.tint}`}
+                            >
+                              <MoneyIcon className="h-4 w-4" />
+                            </span>
+                            <div className="min-w-0">
+                              <p className="font-medium text-fg">
+                                <Link
+                                  href={href}
+                                  className="block truncate max-w-45 md:max-w-xs hover:text-accent-fg hover:underline underline-offset-2"
+                                  title={openLabel}
+                                >
+                                  {row.title}
+                                </Link>
+                              </p>
+                              <p className="sm:hidden text-xs text-faint mt-0.5">
+                                {fmt.date(row.expenseDate, { month: "short", day: "numeric" })}
+                              </p>
+                              {row.note && (
+                                <p className="hidden sm:block text-xs text-faint truncate max-w-xs mt-0.5">
+                                  {row.note}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                        <td className="hidden md:table-cell">
+                          <span className={`badge ${meta.tint}`}>{m.history.kinds[row.kind]}</span>
+                        </td>
+                        <td className="hidden sm:table-cell text-muted whitespace-nowrap">
+                          {fmt.date(row.expenseDate)}
+                        </td>
+                        <td className="text-right whitespace-nowrap">
+                          <span className={`font-semibold tabular ${inflow ? "text-success" : "text-fg"}`}>
+                            {inflow ? "+" : "−"}
+                            {fmt.money(row.amount)}
+                          </span>
+                        </td>
+                        <BalanceCell value={row.balanceAfter} money={fmt.money} />
+                        <td>
+                          <div className="row-actions flex items-center justify-end">
+                            <Link href={href} className="icon-btn" title={openLabel} aria-label={openLabel}>
+                              <Eye />
+                            </Link>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  }
+                  const exp = row;
                   const Icon = getCategoryIcon(exp.category);
                   const glowClass = getCategoryGlow(exp.category);
                   const isCredit = exp.category === "Income";
@@ -495,6 +616,7 @@ export default function ExpensesClient({
                             {fmt.money(exp.amount)}
                           </span>
                         </td>
+                        <BalanceCell value={exp.balanceAfter} money={fmt.money} />
                         <td onClick={(e) => e.stopPropagation()}>
                           <div className="row-actions flex items-center justify-end">
                             <button
@@ -526,7 +648,7 @@ export default function ExpensesClient({
                       </tr>
                       {hasSplits && (
                         <tr className="expand-row">
-                          <td colSpan={5} className="expand-cell bg-subtle/60" data-open={isOpen}>
+                          <td colSpan={6} className="expand-cell bg-subtle/60" data-open={isOpen}>
                             <Collapse open={isOpen}>
                               <div className="pl-7 pr-4 md:pr-28 pb-3">
                                 <SplitBreakdown splits={exp.splits} total={exp.amount} />
